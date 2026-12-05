@@ -1,3 +1,4 @@
+import sys
 import yt_dlp
 from mcp.server.fastmcp import FastMCP
 
