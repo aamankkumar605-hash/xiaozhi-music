@@ -4,20 +4,28 @@ import yt_dlp
 
 def search_song(song_name):
     ydl_opts = {
+        import sys
+import json
+import yt_dlp
+
+def search_song(song_name):
+    ydl_opts = {
         'format': 'bestaudio[abr<=64]/bestaudio/best',
         'noplaylist': True,
         'quiet': True,
         'default_search': 'ytsearch1',
+        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(song_name, download=False)
+            info = ydl.extract_info(f"ytsearch1:{song_name} audio", download=False)
             if 'entries' in info and len(info['entries']) > 0:
                 video = info['entries'][0]
-                return f"Playing: {video.get('title', song_name)} | URL: {video['url']}"
+                return f" गाना मिल गया: {video.get('title', song_name)} | Audio URL: {video['url']}"
             return "गाना नहीं मिला।"
     except Exception as e:
         return f"Error: {str(e)}"
+        
 
 for line in sys.stdin:
     line = line.strip()
