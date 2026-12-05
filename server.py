@@ -30,7 +30,7 @@ def build_ogg(frames):
     seq = 2
     for i, f in enumerate(frames):
         if 0 < len(f) < 255:
-            granule += 2880
+            granule += 960
             pages.extend(page(4 if i == len(frames) - 1 else 0, granule, seq, [f]))
             seq += 1
     return bytes(pages)
@@ -125,8 +125,8 @@ async def process_voice(ws, frames):
         print("User said:", txt, flush=True)
         if not txt: return
         await ws.send_json({"type": "stt", "text": txt})
-        if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग"]):
-            await send_tts(ws, "ठीक है, सावन पर गाना ढूंढ रहा हूँ।")
+        if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग", "चालीसा"]):
+            await send_tts(ws, "ठीक है, सावन पर ढूंढ रहा हूँ।")
             await stream_song(ws, txt)
         else:
             ch = await client.chat.completions.create(messages=[{"role": "system", "content": "तुम अमन के मददगार हिंदी AI असिस्टेंट हो। छोटे जवाब दो।"}, {"role": "user", "content": txt}], model="llama-3.3-70b-versatile")
@@ -146,8 +146,8 @@ async def handle_ws(req):
         nonlocal listening
         frames.clear()
         listening = True
-        print("Listening for 6s...", flush=True)
-        await asyncio.sleep(6.0)
+        print("Listening for 5.5s...", flush=True)
+        await asyncio.sleep(5.5)
         if listening:
             listening = False
             fc = list(frames); frames.clear()
