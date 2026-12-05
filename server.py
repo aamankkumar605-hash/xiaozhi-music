@@ -62,14 +62,12 @@ async def send_tts(ws, text):
 async def search_saavn(query):
     for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ"]:
         query = query.replace(w, " ")
-    q = " ".join(query.split()) or "hindi song"
+    q = urllib.parse.quote(" ".join(query.split()) or "hindi song")
     print("Saavn Searching:", q, flush=True)
-    apis = [
-        "https://saavn.dev" + urllib.parse.quote(q),
-        "https://vercel.app" + urllib.parse.quote(q)
-    ]
+    u1 = "https://saavn" + ".dev/api/search/songs?query=" + q
+    u2 = "https://jiosaavn-api-privatecvc2" + ".vercel.app/search/songs?query=" + q
     async with ClientSession() as s:
-        for api in apis:
+        for api in (u1, u2):
             try:
                 async with s.get(api, timeout=8) as r:
                     if r.status == 200:
@@ -77,13 +75,13 @@ async def search_saavn(query):
                         res = data.get("data", {}).get("results", [])
                         if res:
                             song = res[0]
-                            title = song.get("name", q)
+                            title = song.get("name", "गाना")
                             dl = song.get("downloadUrl", [])
                             if dl:
                                 audio_url = dl[1]["url"] if len(dl) > 1 else dl[0]["url"]
                                 return title, audio_url
             except Exception as e:
-                print("API try err:", e, flush=True)
+                print("API err:", e, flush=True)
     return None, None
 
 async def stream_song(ws, query):
