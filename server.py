@@ -214,7 +214,6 @@ async def handle_ws(request):
 
     async def auto_stop_listener():
         nonlocal is_listening
-        # 4.5 सेकंड तक आवाज़ सुनने के बाद अपने आप प्रोसेस करें
         await asyncio.sleep(4.5)
         if is_listening and len(opus_frames) > 0:
             is_listening = False
@@ -240,7 +239,7 @@ async def handle_ws(request):
                 if state == "start":
                     opus_frames.clear()
                     is_listening = True
-                    print("ESP32 started listening (4.5s window)...", flush=True)
+                    print("ESP32 started listening...", flush=True)
                     asyncio.create_task(auto_stop_listener())
                 elif state == "stop":
                     if is_listening:
@@ -249,3 +248,5 @@ async def handle_ws(request):
                         opus_frames.clear()
                         asyncio.create_task(process_voice(ws, frames_copy))
         elif msg.type == WSMsgType.BINARY:
+            if is_listening and not is_speaking:
+                opus_frames.append(msg.data)
