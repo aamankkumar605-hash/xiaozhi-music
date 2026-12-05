@@ -1,4 +1,4 @@
-import asyncio, json, os, struct, tempfile, urllib.parse, zlib, edge_tts
+import asyncio, json, os, struct, tempfile, urllib.parse, edge_tts
 from aiohttp import web, WSMsgType, ClientSession
 from groq import AsyncGroq
 
@@ -8,22 +8,30 @@ async def handle_ota(req):
     ws_url = "wss://" + req.headers.get("Host", "") + "/ws"
     return web.json_response({"server_time": {"timestamp": 1796490947000, "timezone_offset": 330}, "websocket": {"url": ws_url, "token": "render-free-token"}})
 
-def build_ogg(frames, strip_bytes=0):
+def ogg_crc(data):
+    crc = 0
+    for b in data:
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) if (crc & 0x80000000) else (crc << 1)
+            crc &= 0xFFFFFFFF
+    return crc
+
+def build_ogg(frames):
     serial, granule, pages = 12345678, 0, bytearray()
     def page(htype, gpos, seq, segs):
         st = bytes([len(s) for s in segs])
         body = b"".join(segs)
         hdr = struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, 0, len(segs)) + st
-        crc = zlib.crc32(hdr + body) & 0xFFFFFFFF
+        crc = ogg_crc(hdr + body)
         return struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, crc, len(segs)) + st + body
     pages.extend(page(2, 0, 0, [struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 312, 16000, 0, 0)]))
     pages.extend(page(0, 0, 1, [struct.pack("<8sI", b"OpusTags", 6) + b"Python" + struct.pack("<I", 0)]))
     seq = 2
     for i, f in enumerate(frames):
-        payload = f[strip_bytes:] if len(f) > strip_bytes else b""
-        if 0 < len(payload) < 255:
-            granule += 960
-            pages.extend(page(4 if i == len(frames) - 1 else 0, granule, seq, [payload]))
+        if 0 < len(f) < 255:
+            granule += 2880
+            pages.extend(page(4 if i == len(frames) - 1 else 0, granule, seq, [f]))
             seq += 1
     return bytes(pages)
 
@@ -100,20 +108,12 @@ async def stream_song(ws, query):
     await ws.send_json({"type": "tts", "state": "stop"})
 
 async def process_voice(ws, frames):
-    print("Frames:", len(frames), "Hex0:", frames[0][:8].hex() if frames else "", flush=True)
     if len(frames) < 5: return
-    wav_data = b""
-    for strip in (0, 1, 2, 4, 8, 12, 16):
-        ogg_data = build_ogg(frames, strip)
-        proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await proc.communicate(input=ogg_data)
-        if len(out) > 1000:
-            wav_data = out
-            print("Decoded strip:", strip, "WAV:", len(wav_data), flush=True)
-            break
-    if not wav_data:
-        print("Decode failed", flush=True)
-        return
+    ogg_data = build_ogg(frames)
+    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    wav_data, _ = await proc.communicate(input=ogg_data)
+    print("WAV bytes:", len(wav_data), flush=True)
+    if len(wav_data) < 1000: return
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(wav_data)
