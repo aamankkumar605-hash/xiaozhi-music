@@ -1,4 +1,4 @@
-import asyncio, io, json, os, struct, tempfile, urllib.parse, wave, yt_dlp, edge_tts, opuslib
+import asyncio, json, os, struct, tempfile, urllib.parse, zlib, edge_tts
 from aiohttp import web, WSMsgType, ClientSession
 from groq import AsyncGroq
 
@@ -7,6 +7,25 @@ client = AsyncGroq(api_key=os.environ.get("GROQ_API_KEY", ""))
 async def handle_ota(req):
     ws_url = "wss://" + req.headers.get("Host", "") + "/ws"
     return web.json_response({"server_time": {"timestamp": 1796490947000, "timezone_offset": 330}, "websocket": {"url": ws_url, "token": "render-free-token"}})
+
+def build_ogg(frames, strip_bytes=0):
+    serial, granule, pages = 12345678, 0, bytearray()
+    def page(htype, gpos, seq, segs):
+        st = bytes([len(s) for s in segs])
+        body = b"".join(segs)
+        hdr = struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, 0, len(segs)) + st
+        crc = zlib.crc32(hdr + body) & 0xFFFFFFFF
+        return struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, crc, len(segs)) + st + body
+    pages.extend(page(2, 0, 0, [struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 312, 16000, 0, 0)]))
+    pages.extend(page(0, 0, 1, [struct.pack("<8sI", b"OpusTags", 6) + b"Python" + struct.pack("<I", 0)]))
+    seq = 2
+    for i, f in enumerate(frames):
+        payload = f[strip_bytes:] if len(f) > strip_bytes else b""
+        if 0 < len(payload) < 255:
+            granule += 960
+            pages.extend(page(4 if i == len(frames) - 1 else 0, granule, seq, [payload]))
+            seq += 1
+    return bytes(pages)
 
 def extract_opus(ogg):
     pkts, pos, pnum = [], 0, 0
@@ -24,28 +43,6 @@ def extract_opus(ogg):
         pos, pnum = dpos, pnum + 1
     return pkts
 
-def decode_frames_to_wav(frames):
-    dec = opuslib.Decoder(16000, 1)
-    pcm = bytearray()
-    for f in frames:
-        # अगर फ्रेम में XiaoZhi का बाइनरी हेडर हो तो अलग-अलग ऑफसेट (0, 8, 12, 16) से डिकोड आज़माएं
-        for offset in (0, 16, 12, 8, 4):
-            if len(f) <= offset: continue
-            try:
-                pcm.extend(dec.decode(f[offset:], 960))
-                break
-            except Exception:
-                continue
-    if not pcm:
-        return b""
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(16000)
-        wf.writeframes(bytes(pcm))
-    return buf.getvalue()
-
 async def send_tts(ws, text):
     if ws.closed: return
     print("TTS:", text, flush=True)
@@ -62,33 +59,37 @@ async def send_tts(ws, text):
         await asyncio.sleep(0.055)
     await ws.send_json({"type": "tts", "state": "stop"})
 
-async def stream_song(ws, query):
+async def search_saavn(query):
     for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ"]:
         query = query.replace(w, " ")
     q = " ".join(query.split()) or "hindi song"
-    print("Searching:", q, flush=True)
-    title, audio_url = None, None
-    try:
-        async with ClientSession() as s:
-            async with s.get("https://saavn.dev" + urllib.parse.quote(q), timeout=8) as r:
-                if r.status == 200:
-                    res = (await r.json()).get("data", {}).get("results", [])
-                    if res and res[0].get("downloadUrl"):
-                        title = res[0].get("name", q)
-                        dl = res[0]["downloadUrl"]
-                        audio_url = dl[1]["url"] if len(dl) > 1 else dl[0]["url"]
-    except Exception as e:
-        print("Saavn err:", e, flush=True)
+    print("Saavn Searching:", q, flush=True)
+    apis = [
+        "https://saavn.dev" + urllib.parse.quote(q),
+        "https://vercel.app" + urllib.parse.quote(q)
+    ]
+    async with ClientSession() as s:
+        for api in apis:
+            try:
+                async with s.get(api, timeout=8) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        res = data.get("data", {}).get("results", [])
+                        if res:
+                            song = res[0]
+                            title = song.get("name", q)
+                            dl = song.get("downloadUrl", [])
+                            if dl:
+                                audio_url = dl[1]["url"] if len(dl) > 1 else dl[0]["url"]
+                                return title, audio_url
+            except Exception as e:
+                print("API try err:", e, flush=True)
+    return None, None
+
+async def stream_song(ws, query):
+    title, audio_url = await search_saavn(query)
     if not audio_url:
-        try:
-            loop = asyncio.get_event_loop()
-            info = await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL({'format': 'bestaudio[abr<=64]/bestaudio/best', 'noplaylist': True, 'quiet': True}).extract_info("ytsearch1:" + q + " audio", download=False))
-            if info and info.get('entries'):
-                audio_url, title = info['entries'][0]['url'], info['entries'][0].get('title', q)[:35]
-        except Exception as e:
-            print("YT err:", e, flush=True)
-    if not audio_url:
-        await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।")
+        await send_tts(ws, "माफ़ कीजिये, सावन पर यह गाना नहीं मिला।")
         return
     await send_tts(ws, "अब बज रहा है " + title)
     proc = await asyncio.create_subprocess_exec("ffmpeg", "-t", "90", "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1", "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -101,11 +102,21 @@ async def stream_song(ws, query):
     await ws.send_json({"type": "tts", "state": "stop"})
 
 async def process_voice(ws, frames):
-    print("Frames:", len(frames), flush=True)
+    print("Frames:", len(frames), "First len:", len(frames[0]) if frames else 0, flush=True)
     if len(frames) < 5: return
-    wav_data = decode_frames_to_wav(frames)
-    print("WAV bytes:", len(wav_data), flush=True)
-    if len(wav_data) < 1000: return
+    wav_data = b""
+    # अलग-अलग हेडर साइज (0, 16, 12, 8) से FFmpeg डिकोड टेस्ट करें
+    for strip in (0, 16, 12, 8):
+        ogg_data = build_ogg(frames, strip)
+        proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await proc.communicate(input=ogg_data)
+        if len(out) > 1000:
+            wav_data = out
+            print("Decoded with strip:", strip, "WAV bytes:", len(wav_data), flush=True)
+            break
+    if not wav_data:
+        print("Could not decode audio frames", flush=True)
+        return
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(wav_data)
@@ -118,7 +129,7 @@ async def process_voice(ws, frames):
         if not txt: return
         await ws.send_json({"type": "stt", "text": txt})
         if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "song", "play", "भजन", "music"]):
-            await send_tts(ws, "ठीक है, गाना ढूंढ रहा हूँ।")
+            await send_tts(ws, "ठीक है, सावन पर गाना ढूंढ रहा हूँ।")
             await stream_song(ws, txt)
         else:
             ch = await client.chat.completions.create(messages=[{"role": "system", "content": "तुम अमन के मददगार हिंदी AI असिस्टेंट हो। छोटे जवाब दो।"}, {"role": "user", "content": txt}], model="llama-3.1-8b-instant")
