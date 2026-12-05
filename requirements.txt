@@ -2,4 +2,3 @@ aiohttp
 yt-dlp
 edge-tts
 groq
-opuslib
