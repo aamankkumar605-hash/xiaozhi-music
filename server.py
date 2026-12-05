@@ -19,7 +19,7 @@ def build_ogg(frames):
     pages.extend(page(2, 0, 0, [struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 312, 16000, 0, 0)]))
     pages.extend(page(0, 0, 1, [struct.pack("<8sI", b"OpusTags", 6) + b"Python" + struct.pack("<I", 0)]))
     for i, f in enumerate(frames):
-        if len(f) <= 250:
+        if 0 < len(f) < 255:
             granule += 960
             pages.extend(page(4 if i == len(frames) - 1 else 0, granule, i + 2, [f]))
     return bytes(pages)
@@ -96,20 +96,23 @@ async def stream_song(ws, query):
 
 async def process_voice(ws, frames):
     print("Frames:", len(frames), flush=True)
-    if len(frames) < 5:
-        await send_tts(ws, "आवाज़ सुनाई नहीं दी, कृपया माइक की तार जांचें।")
-        return
-    with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
-        tmp.write(build_ogg(frames))
+    if len(frames) < 5: return
+    ogg_data = build_ogg(frames)
+    # FFmpeg से शुद्ध WAV बनाएं ताकि Groq Whisper 100% स्वीकार करे
+    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    wav_data, _ = await proc.communicate(input=ogg_data)
+    print("WAV bytes:", len(wav_data), flush=True)
+    if len(wav_data) < 1000: return
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(wav_data)
         tpath = tmp.name
     try:
         with open(tpath, "rb") as f:
-            tr = await client.audio.transcriptions.create(file=(tpath, f.read()), model="whisper-large-v3-turbo", language="hi")
+            tr = await client.audio.transcriptions.create(file=("audio.wav", f.read()), model="whisper-large-v3-turbo", language="hi")
         txt = tr.text.strip()
         print("User said:", txt, flush=True)
-        if not txt:
-            await send_tts(ws, "कुछ समझ नहीं आया, फिर से बोलें।")
-            return
+        if not txt: return
         await ws.send_json({"type": "stt", "text": txt})
         if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "song", "play", "भजन", "music"]):
             await send_tts(ws, "ठीक है, गाना ढूंढ रहा हूँ।")
