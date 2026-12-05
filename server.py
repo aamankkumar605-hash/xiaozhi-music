@@ -126,13 +126,13 @@ async def handle_ws(req):
     ws = web.WebSocketResponse()
     await ws.prepare(req)
     print("ESP32 Connected!", flush=True)
-    frames, listening, speaking = [], False, False
+    frames, listening = [], False
 
     async def listen_window():
         nonlocal listening
         frames.clear()
         listening = True
-        print("Now Listening for 4.5s...", flush=True)
+        print("Listening for 4.5s...", flush=True)
         await asyncio.sleep(4.5)
         if listening:
             listening = False
@@ -144,13 +144,9 @@ async def handle_ws(req):
             d = json.loads(msg.data)
             if d.get("type") == "hello":
                 await ws.send_json({"type": "hello", "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
-                speaking = True
-                await send_tts(ws, "नमस्ते अमन! अब बोलिए कौन सा गाना सुनना है?")
-                speaking = False
+            elif d.get("type") == "listen" and d.get("state") == "start" and not listening:
                 asyncio.create_task(listen_window())
-            elif d.get("type") == "listen" and d.get("state") == "start" and not speaking and not listening:
-                asyncio.create_task(listen_window())
-        elif msg.type == WSMsgType.BINARY and listening and not speaking:
+        elif msg.type == WSMsgType.BINARY and listening:
             frames.append(msg.data)
     return ws
 
