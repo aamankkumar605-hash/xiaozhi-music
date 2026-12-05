@@ -13,7 +13,6 @@ from groq import AsyncGroq
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 client = AsyncGroq(api_key=GROQ_API_KEY)
 
-# 1. OTA Endpoint
 async def handle_ota(request):
     host = request.headers.get("Host", "")
     ws_url = f"wss://{host}/ws"
@@ -22,7 +21,6 @@ async def handle_ota(request):
         "websocket": {"url": ws_url, "token": "render-free-token"}
     })
 
-# Raw Opus पैकेट्स को Ogg में पैक करना (Groq Whisper के लिए)
 def build_ogg_from_opus(opus_frames, sample_rate=16000):
     serial = 12345678
     granule = 0
@@ -51,7 +49,6 @@ def build_ogg_from_opus(opus_frames, sample_rate=16000):
         seq += 1
     return bytes(pages)
 
-# Ogg से शुद्ध Opus पैकेट्स निकालना (ESP32 स्पीकर के लिए)
 def extract_opus_packets(ogg_bytes):
     packets = []
     pos = 0
@@ -76,7 +73,6 @@ def extract_opus_packets(ogg_bytes):
         page_num += 1
     return packets
 
-# 2. हिंदी आवाज़ (TTS) भेजना
 async def send_tts(ws, text):
     if ws.closed:
         return
@@ -102,7 +98,6 @@ async def send_tts(ws, text):
         
     await ws.send_json({"type": "tts", "state": "stop"})
 
-# JioSaavn से सीधा हिंदी गाना ढूंढना (बिना YouTube ब्लॉक के)
 async def get_jiosaavn_url(query):
     try:
         q = urllib.parse.quote(query)
@@ -117,14 +112,12 @@ async def get_jiosaavn_url(query):
                         title = song.get("name", query)
                         dl_urls = song.get("downloadUrl", [])
                         if dl_urls:
-                            # 96kbps या सबसे हल्का ऑडियो लिंक लें
                             audio_url = dl_urls[1]["url"] if len(dl_urls) > 1 else dl_urls[0]["url"]
                             return title, audio_url
     except Exception as e:
         print(f"JioSaavn search error: {e}", flush=True)
     return None, None
 
-# 3. गाना ढूंढकर सीधे ESP32 पर बजाना
 async def stream_song_to_ws(ws, song_query):
     clean_query = song_query
     for word in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ"]:
@@ -134,7 +127,6 @@ async def stream_song_to_ws(ws, song_query):
 
     title, audio_url = await get_jiosaavn_url(clean_query)
 
-    # अगर JioSaavn पर न मिले तो YouTube से कोशिश करें
     if not audio_url:
         try:
             ydl_opts = {'format': 'bestaudio[abr<=64]/bestaudio/best', 'noplaylist': True, 'quiet': True, 'default_search': 'ytsearch1'}
@@ -170,7 +162,6 @@ async def stream_song_to_ws(ws, song_query):
         await asyncio.sleep(0.055)
     await ws.send_json({"type": "tts", "state": "stop"})
 
-# 4. माइक की आवाज़ को समझना
 async def process_voice(ws, opus_frames):
     print(f"Processing {len(opus_frames)} voice frames...", flush=True)
     if len(opus_frames) < 5:
@@ -213,7 +204,6 @@ async def process_voice(ws, opus_frames):
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
-# 5. WebSocket Handler
 async def handle_ws(request):
     ws = web.WebSocketResponse()
     await ws.prepare(request)
@@ -249,3 +239,8 @@ async def handle_ws(request):
 app = web.Application()
 app.router.add_route("*", "/ota/", handle_ota)
 app.router.add_route("*", "/", handle_ota)
+app.router.add_get("/ws", handle_ws)
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    web.run_app(app, host="0.0.0.0", port=port)
