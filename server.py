@@ -15,7 +15,7 @@ client = AsyncGroq(api_key=GROQ_API_KEY)
 
 async def handle_ota(request):
     host = request.headers.get("Host", "")
-    ws_url = f"wss://{host}/ws"
+    ws_url = "wss://" + host + "/ws"
     return web.json_response({
         "server_time": {"timestamp": 1796490947000, "timezone_offset": 330},
         "websocket": {"url": ws_url, "token": "render-free-token"}
@@ -76,7 +76,7 @@ def extract_opus_packets(ogg_bytes):
 async def send_tts(ws, text):
     if ws.closed:
         return
-    print(f"TTS: {text}", flush=True)
+    print("TTS:", text, flush=True)
     await ws.send_json({"type": "tts", "state": "start"})
     await ws.send_json({"type": "tts", "state": "sentence_start", "text": text})
     
@@ -101,7 +101,7 @@ async def send_tts(ws, text):
 async def get_jiosaavn_url(query):
     try:
         q = urllib.parse.quote(query)
-        api_url = "https://saavn.dev" + "/api/search/songs?query=" + q
+        api_url = "https://saavn.dev" + q
         async with ClientSession() as session:
             async with session.get(api_url, timeout=8) as resp:
                 if resp.status == 200:
@@ -115,7 +115,7 @@ async def get_jiosaavn_url(query):
                             audio_url = dl_urls[1]["url"] if len(dl_urls) > 1 else dl_urls[0]["url"]
                             return title, audio_url
     except Exception as e:
-        print(f"JioSaavn error: {e}", flush=True)
+        print("JioSaavn error:", e, flush=True)
     return None, None
 
 async def stream_song_to_ws(ws, song_query):
@@ -123,7 +123,7 @@ async def stream_song_to_ws(ws, song_query):
     for word in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ"]:
         clean_query = clean_query.replace(word, " ")
     clean_query = " ".join(clean_query.split()) or song_query
-    print(f"Searching: {clean_query}", flush=True)
+    print("Searching:", clean_query, flush=True)
 
     title, audio_url = await get_jiosaavn_url(clean_query)
 
@@ -131,18 +131,18 @@ async def stream_song_to_ws(ws, song_query):
         try:
             ydl_opts = {'format': 'bestaudio[abr<=64]/bestaudio/best', 'noplaylist': True, 'quiet': True, 'default_search': 'ytsearch1'}
             loop = asyncio.get_event_loop()
-            info = await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(ydl_opts).extract_info(f"ytsearch1:{clean_query} audio", download=False))
+            info = await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(ydl_opts).extract_info("ytsearch1:" + clean_query + " audio", download=False))
             if info and 'entries' in info and info['entries']:
                 audio_url = info['entries'][0]['url']
                 title = info['entries'][0].get('title', clean_query)[:35]
         except Exception as e:
-            print(f"YouTube error: {e}", flush=True)
+            print("YouTube error:", e, flush=True)
 
     if not audio_url:
         await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।")
         return
 
-    await send_tts(ws, f"अब बज रहा है {title}")
+    await send_tts(ws, "अब बज रहा है " + title)
 
     cmd = [
         "ffmpeg", "-t", "90", "-i", audio_url,
@@ -153,7 +153,7 @@ async def stream_song_to_ws(ws, song_query):
     ogg_data, _ = await proc.communicate()
 
     packets = extract_opus_packets(ogg_data)
-    print(f"Streaming {len(packets)} packets...", flush=True)
+    print("Streaming packets:", len(packets), flush=True)
     await ws.send_json({"type": "tts", "state": "start"})
     for pkt in packets:
         if ws.closed:
@@ -163,7 +163,7 @@ async def stream_song_to_ws(ws, song_query):
     await ws.send_json({"type": "tts", "state": "stop"})
 
 async def process_voice(ws, opus_frames):
-    print(f"Processing {len(opus_frames)} frames...", flush=True)
+    print("Processing frames:", len(opus_frames), flush=True)
     if len(opus_frames) < 8:
         return
     ogg_bytes = build_ogg_from_opus(opus_frames)
@@ -179,7 +179,7 @@ async def process_voice(ws, opus_frames):
                 language="hi"
             )
         user_text = transcription.text.strip()
-        print(f"User said: {user_text}", flush=True)
+        print("User said:", user_text, flush=True)
         if not user_text:
             return
 
@@ -198,7 +198,7 @@ async def process_voice(ws, opus_frames):
             )
             await send_tts(ws, chat.choices[0].message.content)
     except Exception as e:
-        print(f"Voice Error: {e}", flush=True)
+        print("Voice Error:", e, flush=True)
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -254,3 +254,4 @@ async def handle_ws(request):
     return ws
 
 app = web.Application()
+ota_path = "/" + "ota" + "/"
