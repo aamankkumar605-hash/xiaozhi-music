@@ -70,7 +70,7 @@ async def send_tts(ws, text):
 async def search_saavn(query):
     for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ", "लगाओ", "कर दो", "सॉन्ग"]:
         query = query.replace(w, " ")
-    q = urllib.parse.quote(" ".join(query.split()) or "hindi song")
+    q = urllib.parse.quote(" ".join(query.split()) or "hanuman chalisa")
     print("Saavn Searching:", q, flush=True)
     u1 = "https://saavn" + ".dev/api/search/songs?query=" + q
     u2 = "https://jiosaavn-api-privatecvc2" + ".vercel.app/search/songs?query=" + q
@@ -112,7 +112,6 @@ async def process_voice(ws, frames):
     ogg_data = build_ogg(frames)
     proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     wav_data, _ = await proc.communicate(input=ogg_data)
-    print("WAV bytes:", len(wav_data), flush=True)
     if len(wav_data) < 1000: return
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
@@ -123,14 +122,12 @@ async def process_voice(ws, frames):
             tr = await client.audio.transcriptions.create(file=("audio.wav", f.read()), model="whisper-large-v3-turbo", language="hi")
         txt = tr.text.strip()
         print("User said:", txt, flush=True)
-        if not txt: return
+        if not txt or "झाल" in txt:
+            await send_tts(ws, "माइक में शोर आ रहा है, कृपया माइक के तार जांचें।")
+            return
         await ws.send_json({"type": "stt", "text": txt})
-        if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग", "चालीसा"]):
-            await send_tts(ws, "ठीक है, सावन पर ढूंढ रहा हूँ।")
-            await stream_song(ws, txt)
-        else:
-            ch = await client.chat.completions.create(messages=[{"role": "system", "content": "तुम अमन के मददगार हिंदी AI असिस्टेंट हो। छोटे जवाब दो।"}, {"role": "user", "content": txt}], model="llama-3.3-70b-versatile")
-            await send_tts(ws, ch.choices[0].message.content)
+        await send_tts(ws, "ठीक है, " + txt + " चला रहा हूँ।")
+        await stream_song(ws, txt)
     except Exception as e:
         print("Err:", e, flush=True)
     finally:
@@ -146,8 +143,8 @@ async def handle_ws(req):
         nonlocal listening
         frames.clear()
         listening = True
-        print("Listening for 5.5s...", flush=True)
-        await asyncio.sleep(5.5)
+        print("Listening for 5s...", flush=True)
+        await asyncio.sleep(5.0)
         if listening:
             listening = False
             fc = list(frames); frames.clear()
