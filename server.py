@@ -252,6 +252,11 @@ async def handle_ws(request):
 
     print("ESP32 WebSocket Disconnected.", flush=True)
     return ws
-
 app = web.Application()
-ota_path = "/" + "ota" + "/"
+app.router.add_get("/", handle_ota)
+app.router.add_post("/", handle_ota)
+app.router.add_get("/ota/", handle_ota)
+app.router.add_post("/ota/", handle_ota)
+app.router.add_get("/ws", handle_ws)
+port = int(os.environ.get("PORT", 10000))
+web.run_app(app, host="0.0.0.0", port=port)
