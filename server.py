@@ -51,7 +51,7 @@ def extract_opus(ogg):
         pos, pnum = dpos, pnum + 1
     return pkts
 
-async def send_tts(ws, text):
+async def send_tts(ws, text, keep_open=False):
     if ws.closed: return
     print("TTS:", text, flush=True)
     await ws.send_json({"type": "tts", "state": "start"})
@@ -65,7 +65,8 @@ async def send_tts(ws, text):
         if ws.closed: break
         await ws.send_bytes(pkt)
         await asyncio.sleep(0.055)
-    await ws.send_json({"type": "tts", "state": "stop"})
+    if not keep_open and not ws.closed:
+        await ws.send_json({"type": "tts", "state": "stop"})
 
 async def search_saavn(query):
     for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ", "लगाओ", "कर दो", "सॉन्ग"]:
@@ -97,20 +98,21 @@ async def stream_song(ws, query):
     if not audio_url:
         await send_tts(ws, "माफ़ कीजिये, सावन पर यह गाना नहीं मिला।")
         return
-    await send_tts(ws, "अब बज रहा है " + title)
+    await send_tts(ws, "अब बज रहा है " + title, keep_open=True)
     proc = await asyncio.create_subprocess_exec("ffmpeg", "-t", "90", "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1", "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     ogg, _ = await proc.communicate()
-    await ws.send_json({"type": "tts", "state": "start"})
     for pkt in extract_opus(ogg):
         if ws.closed: break
         await ws.send_bytes(pkt)
         await asyncio.sleep(0.055)
-    await ws.send_json({"type": "tts", "state": "stop"})
+    if not ws.closed:
+        await ws.send_json({"type": "tts", "state": "stop"})
 
 async def process_voice(ws, frames):
     if len(frames) < 5: return
     ogg_data = build_ogg(frames)
-    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    # माइक की आवाज़ को 4 गुना तेज़ (volume=4.0) और साफ़ करें
+    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-af", "volume=4.0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     wav_data, _ = await proc.communicate(input=ogg_data)
     if len(wav_data) < 1000: return
 
@@ -122,11 +124,8 @@ async def process_voice(ws, frames):
             tr = await client.audio.transcriptions.create(file=("audio.wav", f.read()), model="whisper-large-v3-turbo", language="hi")
         txt = tr.text.strip()
         print("User said:", txt, flush=True)
-        if not txt or "झाल" in txt:
-            await send_tts(ws, "माइक में शोर आ रहा है, कृपया माइक के तार जांचें।")
-            return
+        if not txt: return
         await ws.send_json({"type": "stt", "text": txt})
-        await send_tts(ws, "ठीक है, " + txt + " चला रहा हूँ।")
         await stream_song(ws, txt)
     except Exception as e:
         print("Err:", e, flush=True)
