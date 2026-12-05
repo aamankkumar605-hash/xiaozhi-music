@@ -164,8 +164,8 @@ async def stream_song_to_ws(ws, song_query):
 
 async def process_voice(ws, opus_frames):
     print(f"Processing {len(opus_frames)} voice frames...", flush=True)
-    if len(opus_frames) < 5:
-        print("Too few audio frames (Mic might be silent or disconnected).", flush=True)
+    if len(opus_frames) < 8:
+        print("Too few audio frames.", flush=True)
         return
     ogg_bytes = build_ogg_from_opus(opus_frames)
     with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
@@ -209,11 +209,22 @@ async def handle_ws(request):
     await ws.prepare(request)
     print("ESP32 WebSocket Connected!", flush=True)
     opus_frames = []
+    is_listening = False
+    is_speaking = False
+
+    async def auto_stop_listener():
+        nonlocal is_listening
+        # 4.5 सेकंड तक आवाज़ सुनने के बाद अपने आप प्रोसेस करें
+        await asyncio.sleep(4.5)
+        if is_listening and len(opus_frames) > 0:
+            is_listening = False
+            frames_copy = list(opus_frames)
+            opus_frames.clear()
+            await process_voice(ws, frames_copy)
 
     async for msg in ws:
         if msg.type == WSMsgType.TEXT:
             data = json.loads(msg.data)
-            print(f"ESP32 Msg: {data}", flush=True)
             msg_type = data.get("type")
             if msg_type == "hello":
                 await ws.send_json({
@@ -221,26 +232,20 @@ async def handle_ws(request):
                     "transport": "websocket",
                     "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}
                 })
-                asyncio.create_task(send_tts(ws, "नमस्ते अमन! बोलने के लिए बूट बटन दबाएं।"))
+                is_speaking = True
+                await send_tts(ws, "नमस्ते अमन! अब बोलिए कौन सा गाना सुनना है?")
+                is_speaking = False
             elif msg_type == "listen":
                 state = data.get("state")
                 if state == "start":
                     opus_frames.clear()
-                    print("ESP32 started listening...", flush=True)
+                    is_listening = True
+                    print("ESP32 started listening (4.5s window)...", flush=True)
+                    asyncio.create_task(auto_stop_listener())
                 elif state == "stop":
-                    asyncio.create_task(process_voice(ws, list(opus_frames)))
-                    opus_frames.clear()
+                    if is_listening:
+                        is_listening = False
+                        frames_copy = list(opus_frames)
+                        opus_frames.clear()
+                        asyncio.create_task(process_voice(ws, frames_copy))
         elif msg.type == WSMsgType.BINARY:
-            opus_frames.append(msg.data)
-
-    print("ESP32 WebSocket Disconnected.", flush=True)
-    return ws
-
-app = web.Application()
-app.router.add_route("*", "/ota/", handle_ota)
-app.router.add_route("*", "/", handle_ota)
-app.router.add_get("/ws", handle_ws)
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    web.run_app(app, host="0.0.0.0", port=port)
