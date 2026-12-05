@@ -3,10 +3,11 @@ import json
 import os
 import struct
 import tempfile
+import urllib.parse
 import zlib
 import yt_dlp
 import edge_tts
-from aiohttp import web, WSMsgType
+from aiohttp import web, WSMsgType, ClientSession
 from groq import AsyncGroq
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
@@ -21,7 +22,7 @@ async def handle_ota(request):
         "websocket": {"url": ws_url, "token": "render-free-token"}
     })
 
-# Raw Opus पैकेट्स को Ogg फाइल में पैक करना (ताकि Groq Whisper सुन सके)
+# Raw Opus पैकेट्स को Ogg में पैक करना (Groq Whisper के लिए)
 def build_ogg_from_opus(opus_frames, sample_rate=16000):
     serial = 12345678
     granule = 0
@@ -35,7 +36,6 @@ def build_ogg_from_opus(opus_frames, sample_rate=16000):
         header = struct.pack("<4sBBqIIIB", b"OggS", 0, header_type, granule_pos, serial, page_seq, crc, len(segments)) + seg_table
         return header + body
 
-    # OpusHead & OpusTags
     opus_head = struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 312, sample_rate, 0, 0)
     opus_tags = struct.pack("<8sI", b"OpusTags", 6) + b"Python" + struct.pack("<I", 0)
     pages.extend(make_page(2, 0, 0, [opus_head]))
@@ -45,13 +45,13 @@ def build_ogg_from_opus(opus_frames, sample_rate=16000):
     for i, frame in enumerate(opus_frames):
         if len(frame) > 250:
             continue
-        granule += 960  # 60ms @ 16kHz
+        granule += 960
         htype = 4 if i == len(opus_frames) - 1 else 0
         pages.extend(make_page(htype, granule, seq, [frame]))
         seq += 1
     return bytes(pages)
 
-# Ogg कंटेनर से शुद्ध Opus पैकेट्स निकालना (ESP32 स्पीकर के लिए)
+# Ogg से शुद्ध Opus पैकेट्स निकालना (ESP32 स्पीकर के लिए)
 def extract_opus_packets(ogg_bytes):
     packets = []
     pos = 0
@@ -102,32 +102,56 @@ async def send_tts(ws, text):
         
     await ws.send_json({"type": "tts", "state": "stop"})
 
-# 3. YouTube से गाना ढूंढकर सीधे स्पीकर पर बजाना
+# JioSaavn से सीधा हिंदी गाना ढूंढना (बिना YouTube ब्लॉक के)
+async def get_jiosaavn_url(query):
+    try:
+        q = urllib.parse.quote(query)
+        url = f"https://saavn.dev{q}"
+        async with ClientSession() as session:
+            async with session.get(url, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    results = data.get("data", {}).get("results", [])
+                    if results:
+                        song = results[0]
+                        title = song.get("name", query)
+                        dl_urls = song.get("downloadUrl", [])
+                        if dl_urls:
+                            # 96kbps या सबसे हल्का ऑडियो लिंक लें
+                            audio_url = dl_urls[1]["url"] if len(dl_urls) > 1 else dl_urls[0]["url"]
+                            return title, audio_url
+    except Exception as e:
+        print(f"JioSaavn search error: {e}", flush=True)
+    return None, None
+
+# 3. गाना ढूंढकर सीधे ESP32 पर बजाना
 async def stream_song_to_ws(ws, song_query):
     clean_query = song_query
-    for word in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई"]:
+    for word in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ"]:
         clean_query = clean_query.replace(word, " ")
     clean_query = " ".join(clean_query.split()) or song_query
+    print(f"Searching song: {clean_query}", flush=True)
 
-    ydl_opts = {
-        'format': 'bestaudio[abr<=64]/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'default_search': 'ytsearch1',
-    }
-    loop = asyncio.get_event_loop()
-    info = await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(ydl_opts).extract_info(f"ytsearch1:{clean_query} audio", download=False))
-    if not info or 'entries' not in info or not info['entries']:
-        await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।")
+    title, audio_url = await get_jiosaavn_url(clean_query)
+
+    # अगर JioSaavn पर न मिले तो YouTube से कोशिश करें
+    if not audio_url:
+        try:
+            ydl_opts = {'format': 'bestaudio[abr<=64]/bestaudio/best', 'noplaylist': True, 'quiet': True, 'default_search': 'ytsearch1'}
+            loop = asyncio.get_event_loop()
+            info = await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(ydl_opts).extract_info(f"ytsearch1:{clean_query} audio", download=False))
+            if info and 'entries' in info and info['entries']:
+                audio_url = info['entries'][0]['url']
+                title = info['entries'][0].get('title', clean_query)[:35]
+        except Exception as e:
+            print(f"YouTube search error: {e}", flush=True)
+
+    if not audio_url:
+        await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला। कोई दूसरा नाम बोलें।")
         return
-
-    video = info['entries'][0]
-    audio_url = video['url']
-    title = video.get('title', clean_query)[:40]
 
     await send_tts(ws, f"अब बज रहा है {title}")
 
-    # गाने के पहले 90 सेकंड स्ट्रीम करें (ताकि Render की 512MB RAM सुरक्षित रहे)
     cmd = [
         "ffmpeg", "-t", "90", "-i", audio_url,
         "-acodec", "libopus", "-ar", "16000", "-ac", "1",
@@ -136,17 +160,21 @@ async def stream_song_to_ws(ws, song_query):
     proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     ogg_data, _ = await proc.communicate()
 
+    packets = extract_opus_packets(ogg_data)
+    print(f"Streaming {len(packets)} audio packets to ESP32...", flush=True)
     await ws.send_json({"type": "tts", "state": "start"})
-    for pkt in extract_opus_packets(ogg_data):
+    for pkt in packets:
         if ws.closed:
             break
         await ws.send_bytes(pkt)
         await asyncio.sleep(0.055)
     await ws.send_json({"type": "tts", "state": "stop"})
 
-# 4. माइक की आवाज़ को टेक्स्ट में बदलकर जवाब या गाना चलाना
+# 4. माइक की आवाज़ को समझना
 async def process_voice(ws, opus_frames):
+    print(f"Processing {len(opus_frames)} voice frames...", flush=True)
     if len(opus_frames) < 5:
+        print("Too few audio frames (Mic might be silent or disconnected).", flush=True)
         return
     ogg_bytes = build_ogg_from_opus(opus_frames)
     with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
@@ -167,12 +195,13 @@ async def process_voice(ws, opus_frames):
 
         await ws.send_json({"type": "stt", "text": user_text})
 
-        if any(word in user_text.lower() for word in ["गाना", "चलाओ", "सुनाओ", "song", "play", "भजन", "music", "संगीत"]):
+        if any(word in user_text.lower() for word in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "song", "play", "भजन", "music", "संगीत"]):
+            await send_tts(ws, "ठीक है, गाना ढूंढ रहा हूँ।")
             await stream_song_to_ws(ws, user_text)
         else:
             chat = await client.chat.completions.create(
                 messages=[
-                    {"role": "system", "content": "तुम अमन के मददगार हिंदी AI असिस्टेंट हो। छोटे और प्यारे जवाब दो।"},
+                    {"role": "system", "content": "तुम अमन के मददगार हिंदी AI असिस्टेंट हो। छोटे जवाब दो।"},
                     {"role": "user", "content": user_text}
                 ],
                 model="llama-3.1-8b-instant"
@@ -188,11 +217,13 @@ async def process_voice(ws, opus_frames):
 async def handle_ws(request):
     ws = web.WebSocketResponse()
     await ws.prepare(request)
+    print("ESP32 WebSocket Connected!", flush=True)
     opus_frames = []
 
     async for msg in ws:
         if msg.type == WSMsgType.TEXT:
             data = json.loads(msg.data)
+            print(f"ESP32 Msg: {data}", flush=True)
             msg_type = data.get("type")
             if msg_type == "hello":
                 await ws.send_json({
@@ -200,24 +231,21 @@ async def handle_ws(request):
                     "transport": "websocket",
                     "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}
                 })
-                asyncio.create_task(send_tts(ws, "नमस्ते अमन! अब आप कोई भी हिंदी गाना बोलकर चला सकते हैं।"))
+                asyncio.create_task(send_tts(ws, "नमस्ते अमन! बोलने के लिए बूट बटन दबाएं।"))
             elif msg_type == "listen":
                 state = data.get("state")
                 if state == "start":
                     opus_frames.clear()
+                    print("ESP32 started listening...", flush=True)
                 elif state == "stop":
                     asyncio.create_task(process_voice(ws, list(opus_frames)))
                     opus_frames.clear()
         elif msg.type == WSMsgType.BINARY:
             opus_frames.append(msg.data)
 
+    print("ESP32 WebSocket Disconnected.", flush=True)
     return ws
 
 app = web.Application()
 app.router.add_route("*", "/ota/", handle_ota)
 app.router.add_route("*", "/", handle_ota)
-app.router.add_get("/ws", handle_ws)
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    web.run_app(app, host="0.0.0.0", port=port)
