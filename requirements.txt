@@ -1,3 +1,4 @@
-websockets
+aiohttp
 yt-dlp
-mcp
+edge-tts
+groq
