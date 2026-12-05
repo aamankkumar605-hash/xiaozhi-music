@@ -68,7 +68,7 @@ async def send_tts(ws, text):
     await ws.send_json({"type": "tts", "state": "stop"})
 
 async def search_saavn(query):
-    for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ"]:
+    for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ", "लगाओ", "कर दो", "सॉन्ग"]:
         query = query.replace(w, " ")
     q = urllib.parse.quote(" ".join(query.split()) or "hindi song")
     print("Saavn Searching:", q, flush=True)
@@ -125,11 +125,11 @@ async def process_voice(ws, frames):
         print("User said:", txt, flush=True)
         if not txt: return
         await ws.send_json({"type": "stt", "text": txt})
-        if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "song", "play", "भजन", "music"]):
+        if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग"]):
             await send_tts(ws, "ठीक है, सावन पर गाना ढूंढ रहा हूँ।")
             await stream_song(ws, txt)
         else:
-            ch = await client.chat.completions.create(messages=[{"role": "system", "content": "तुम अमन के मददगार हिंदी AI असिस्टेंट हो। छोटे जवाब दो।"}, {"role": "user", "content": txt}], model="llama-3.1-8b-instant")
+            ch = await client.chat.completions.create(messages=[{"role": "system", "content": "तुम अमन के मददगार हिंदी AI असिस्टेंट हो। छोटे जवाब दो।"}, {"role": "user", "content": txt}], model="llama-3.3-70b-versatile")
             await send_tts(ws, ch.choices[0].message.content)
     except Exception as e:
         print("Err:", e, flush=True)
@@ -146,8 +146,8 @@ async def handle_ws(req):
         nonlocal listening
         frames.clear()
         listening = True
-        print("Listening for 4.5s...", flush=True)
-        await asyncio.sleep(4.5)
+        print("Listening for 6s...", flush=True)
+        await asyncio.sleep(6.0)
         if listening:
             listening = False
             fc = list(frames); frames.clear()
