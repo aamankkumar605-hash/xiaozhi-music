@@ -101,9 +101,9 @@ async def send_tts(ws, text):
 async def get_jiosaavn_url(query):
     try:
         q = urllib.parse.quote(query)
-        url = f"https://saavn.dev{q}"
+        api_url = "https://saavn.dev" + "/api/search/songs?query=" + q
         async with ClientSession() as session:
-            async with session.get(url, timeout=8) as resp:
+            async with session.get(api_url, timeout=8) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     results = data.get("data", {}).get("results", [])
@@ -115,7 +115,7 @@ async def get_jiosaavn_url(query):
                             audio_url = dl_urls[1]["url"] if len(dl_urls) > 1 else dl_urls[0]["url"]
                             return title, audio_url
     except Exception as e:
-        print(f"JioSaavn search error: {e}", flush=True)
+        print(f"JioSaavn error: {e}", flush=True)
     return None, None
 
 async def stream_song_to_ws(ws, song_query):
@@ -123,7 +123,7 @@ async def stream_song_to_ws(ws, song_query):
     for word in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ"]:
         clean_query = clean_query.replace(word, " ")
     clean_query = " ".join(clean_query.split()) or song_query
-    print(f"Searching song: {clean_query}", flush=True)
+    print(f"Searching: {clean_query}", flush=True)
 
     title, audio_url = await get_jiosaavn_url(clean_query)
 
@@ -136,10 +136,10 @@ async def stream_song_to_ws(ws, song_query):
                 audio_url = info['entries'][0]['url']
                 title = info['entries'][0].get('title', clean_query)[:35]
         except Exception as e:
-            print(f"YouTube search error: {e}", flush=True)
+            print(f"YouTube error: {e}", flush=True)
 
     if not audio_url:
-        await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला। कोई दूसरा नाम बोलें।")
+        await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।")
         return
 
     await send_tts(ws, f"अब बज रहा है {title}")
@@ -153,7 +153,7 @@ async def stream_song_to_ws(ws, song_query):
     ogg_data, _ = await proc.communicate()
 
     packets = extract_opus_packets(ogg_data)
-    print(f"Streaming {len(packets)} audio packets to ESP32...", flush=True)
+    print(f"Streaming {len(packets)} packets...", flush=True)
     await ws.send_json({"type": "tts", "state": "start"})
     for pkt in packets:
         if ws.closed:
@@ -163,9 +163,8 @@ async def stream_song_to_ws(ws, song_query):
     await ws.send_json({"type": "tts", "state": "stop"})
 
 async def process_voice(ws, opus_frames):
-    print(f"Processing {len(opus_frames)} voice frames...", flush=True)
+    print(f"Processing {len(opus_frames)} frames...", flush=True)
     if len(opus_frames) < 8:
-        print("Too few audio frames.", flush=True)
         return
     ogg_bytes = build_ogg_from_opus(opus_frames)
     with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
@@ -250,3 +249,8 @@ async def handle_ws(request):
         elif msg.type == WSMsgType.BINARY:
             if is_listening and not is_speaking:
                 opus_frames.append(msg.data)
+
+    print("ESP32 WebSocket Disconnected.", flush=True)
+    return ws
+
+app = web.Application()
