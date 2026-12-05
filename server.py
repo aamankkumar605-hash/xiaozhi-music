@@ -102,20 +102,19 @@ async def stream_song(ws, query):
     await ws.send_json({"type": "tts", "state": "stop"})
 
 async def process_voice(ws, frames):
-    print("Frames:", len(frames), "First len:", len(frames[0]) if frames else 0, flush=True)
+    print("Frames:", len(frames), "Hex0:", frames[0][:8].hex() if frames else "", flush=True)
     if len(frames) < 5: return
     wav_data = b""
-    # अलग-अलग हेडर साइज (0, 16, 12, 8) से FFmpeg डिकोड टेस्ट करें
-    for strip in (0, 16, 12, 8):
+    for strip in (0, 1, 2, 4, 8, 12, 16):
         ogg_data = build_ogg(frames, strip)
         proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out, _ = await proc.communicate(input=ogg_data)
         if len(out) > 1000:
             wav_data = out
-            print("Decoded with strip:", strip, "WAV bytes:", len(wav_data), flush=True)
+            print("Decoded strip:", strip, "WAV:", len(wav_data), flush=True)
             break
     if not wav_data:
-        print("Could not decode audio frames", flush=True)
+        print("Decode failed", flush=True)
         return
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
