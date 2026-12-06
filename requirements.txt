@@ -1,4 +1,2 @@
 aiohttp
-yt-dlp
-edge-tts
-groq
+websockets
