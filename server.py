@@ -122,11 +122,12 @@ async def process_voice(ws, frames, st):
             await ws.send_json({"type": "iot", "commands": [{"name": "Speaker", "method": "SetVolume", "parameters": {"volume": st["vol"]}}]})
             await send_tts(ws, f"वॉल्यूम {st['vol']} कर दिया है।")
         else:
-            # AI से सही गाने का नाम निकलवाएं ताकि गलत गाना न बजे
-            ch = await client.chat.completions.create(messages=[{"role": "system", "content": "Extract ONLY the exact Hindi/Bollywood song or bhajan name from user text. Reply with ONLY the clean song name, nothing else."}, {"role": "user", "content": txt}], model="llama-3.3-70b-versatile")
-            song_name = ch.choices[0].message.content.strip()
-            await send_tts(ws, f"ठीक है, {song_name} चला रहा हूँ।", keep_open=True)
-            await stream_song(ws, song_name, st)
+            clean_song = txt
+            for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "music", "सॉन्ग", "का", "की", "के", "कोई"]:
+                clean_song = clean_song.replace(w, " ")
+            clean_song = " ".join(clean_song.split()) or txt
+            await send_tts(ws, f"ठीक है, {clean_song} चला रहा हूँ।", keep_open=True)
+            await stream_song(ws, clean_song, st)
     finally:
         if os.path.exists(tpath): os.remove(tpath)
 
