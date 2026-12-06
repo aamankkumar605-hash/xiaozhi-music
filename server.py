@@ -1,4 +1,4 @@
-import asyncio, json, os, struct, tempfile, urllib.parse, edge_tts
+import asyncio, json, os, re, struct, tempfile, urllib.parse, edge_tts
 from aiohttp import web, WSMsgType, ClientSession
 from groq import AsyncGroq
 
@@ -52,6 +52,21 @@ def extract_opus(ogg):
         pos, pnum = dpos, pnum + 1
     return pkts
 
+async def set_esp_volume(ws, vol):
+    vol = max(10, min(100, int(vol)))
+    print("Setting volume:", vol, flush=True)
+    # XiaoZhi Device MCP वॉल्यूम कमांड
+    await ws.send_json({
+        "type": "mcp",
+        "payload": {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "self.audio_speaker.set_volume", "arguments": {"volume": vol}}
+        }
+    })
+    await send_tts(ws, f"वॉल्यूम {vol} प्रतिशत कर दिया है।")
+
 async def send_tts(ws, text, keep_open=False):
     if ws.closed: return
     print("TTS:", text, flush=True)
@@ -98,26 +113,52 @@ async def search_saavn(query):
 
 async def stream_song(ws, query, state_dict):
     state_dict["playing"] = True
+    proc = None
     try:
         title, audio_url = await search_saavn(query)
         if not audio_url:
             await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।")
             return
         await send_tts(ws, "अब बज रहा है " + title, keep_open=True)
-        proc = await asyncio.create_subprocess_exec("ffmpeg", "-t", "240", "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1", "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        ogg, _ = await proc.communicate()
-        for pkt in extract_opus(ogg):
-            if ws.closed or not state_dict["playing"]: break
-            await ws.send_bytes(pkt)
-            await asyncio.sleep(0.055)
+        # लाइव स्ट्रीमिंग (RAM बचाते हुए पूरा गाना बजाएं)
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+            "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1",
+            "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        buf = bytearray()
+        while True:
+            if ws.closed or not state_dict["playing"]:
+                break
+            chunk = await proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            # जब भी पर्याप्त Ogg पेज जमा हों, तुरंत डिकोड करके भेजें
+            last_ogg = buf.rfind(b"OggS")
+            if last_ogg > 1024:
+                ready_part = bytes(buf[:last_ogg])
+                del buf[:last_ogg]
+                for pkt in extract_opus(ready_part):
+                    if ws.closed or not state_dict["playing"]: break
+                    await ws.send_bytes(pkt)
+                    await asyncio.sleep(0.056)
+        if buf and not ws.closed and state_dict["playing"]:
+            for pkt in extract_opus(bytes(buf)):
+                if ws.closed or not state_dict["playing"]: break
+                await ws.send_bytes(pkt)
+                await asyncio.sleep(0.056)
         if not ws.closed:
             await ws.send_json({"type": "tts", "state": "stop"})
     finally:
         state_dict["playing"] = False
+        if proc and proc.returncode is None:
+            proc.terminate()
 
 async def process_voice(ws, frames, state_dict):
     frames = frames[6:]
-    if len(frames) < 8: return
+    if len(frames) < 10: return
     offset = 16 if (len(frames[0]) > 20 and frames[0][0] == 0 and frames[0][1] == 0) else (4 if len(frames[0]) > 64 else 0)
     ogg_data = build_ogg(frames, offset)
     proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -132,11 +173,31 @@ async def process_voice(ws, frames, state_dict):
             tr = await client.audio.transcriptions.create(file=("audio.wav", f.read()), model="whisper-large-v3-turbo", language="hi")
         txt = tr.text.strip()
         print("User said:", txt, flush=True)
-        if not txt or len(txt) < 3 or any(noise in txt for noise in ["प्र ", "प्रफ़", "झाल", "प्रणाब"]):
+
+        # Whisper की खाली शोर वाली झूठी आवाज़ों (Hallucinations) को रोकें
+        bad_phrases = ["कर दो", "प्र ", "प्रफ़", "झाल", "प्रणाब", "धन्यवाद", "सब्सक्राइब", "थैंक यू", "ओके", "हम्म"]
+        if not txt or len(txt) < 4 or any(b in txt.lower() for b in bad_phrases):
+            print("Ignored noise/hallucination.", flush=True)
             return
+
         await ws.send_json({"type": "stt", "text": txt})
-        await send_tts(ws, "ठीक है, " + txt + " चला रहा हूँ।", keep_open=True)
-        await stream_song(ws, txt, state_dict)
+
+        # 1. आवाज़ (Volume) कंट्रोल चेक करें
+        if any(w in txt.lower() for w in ["आवाज़", "आवाज", "वॉल्यूम", "volume", "साउंड"]):
+            nums = re.findall(r"\d+", txt)
+            if nums:
+                state_dict["vol"] = int(nums[0])
+            elif any(w in txt.lower() for w in ["फुल", "तेज़", "तेज", "बढ़ा", "ज्यादा", "ज़्यादा", "high", "max"]):
+                state_dict["vol"] = min(100, state_dict["vol"] + 25)
+            elif any(w in txt.lower() for w in ["कम", "धीमा", "धीरे", "लो", "low", "down"]):
+                state_dict["vol"] = max(15, state_dict["vol"] - 25)
+            await set_esp_volume(ws, state_dict["vol"])
+            return
+
+        # 2. गाना चलाने के स्पष्ट शब्द होने पर ही गाना चलाएं
+        if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग", "चालीसा"]):
+            await send_tts(ws, "ठीक है, गाना ढूंढ रहा हूँ।", keep_open=True)
+            await stream_song(ws, txt, state_dict)
     except Exception as e:
         print("Err:", e, flush=True)
     finally:
@@ -147,7 +208,7 @@ async def handle_ws(req):
     await ws.prepare(req)
     print("ESP32 Connected!", flush=True)
     frames, listening = [], False
-    state_dict = {"playing": False}
+    state_dict = {"playing": False, "vol": 60}
 
     async def listen_window():
         nonlocal listening
@@ -162,21 +223,18 @@ async def handle_ws(req):
 
     async for msg in ws:
         if msg.type == WSMsgType.TEXT:
-            d = json.loads(msg.data)
-            msg_type = d.get("type")
-            if msg_type == "hello":
-                await ws.send_json({"type": "hello", "version": 1, "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
-            elif msg_type == "abort":
-                # बटन दबाने पर चल रहा गाना तुरंत रुकेगा ताकि आप नया गाना बोल सकें
-                state_dict["playing"] = False
-            elif msg_type == "listen" and d.get("state") == "start":
-                # जब तक गाना बज रहा है (playing=True), स्पीकर के शोर को न सुनें
-                if not listening and not state_dict["playing"]:
-                    asyncio.create_task(listen_window())
-        elif msg.type == WSMsgType.BINARY and listening and not state_dict["playing"]:
-            frames.append(msg.data)
-    return ws
-
+    d = json.loads(msg.data)
+msg_type = d.get("type")
+if msg_type == "hello":
+await ws.send_json({"type": "hello", "version": 1, "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
+elif msg_type == "abort":
+state_dict["playing"] = False
+elif msg_type == "listen" and d.get("state") == "start":
+if not listening and not state_dict["playing"]:
+asyncio.create_task(listen_window())
+elif msg.type == WSMsgType.BINARY and listening and not state_dict["playing"]:
+frames.append(msg.data)
+return ws
 app = web.Application()
 app.router.add_get("/", handle_ota); app.router.add_post("/", handle_ota)
 app.router.add_get("/ota/", handle_ota); app.router.add_post("/ota/", handle_ota)
