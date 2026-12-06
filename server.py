@@ -131,8 +131,7 @@ async def process_voice(ws, frames, st):
         if os.path.exists(tpath): os.remove(tpath)
 
 async def handle_ws(req):
-    ws = web.WebSocketResponse()
-    await ws.prepare(req)
+    ws = web.WebSocketResponse(); await ws.prepare(req)
     print("ESP32 Connected!", flush=True)
     frames, st = [], {"listening": False, "speaking": False, "playing": False, "vol": 60}
     async def listen_window():
@@ -156,7 +155,5 @@ async def handle_ws(req):
     return ws
 
 app = web.Application()
-app.router.add_get("/", handle_ota); app.router.add_post("/", handle_ota)
-app.router.add_get("/ota/", handle_ota); app.router.add_post("/ota/", handle_ota)
-app.router.add_get("/ws", handle_ws)
+app.router.add_get("/", handle_ota); app.router.add_post("/", handle_ota); app.router.add_get("/ota/", handle_ota); app.router.add_post("/ota/", handle_ota); app.router.add_get("/ws", handle_ws)
 web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
