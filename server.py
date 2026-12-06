@@ -94,8 +94,8 @@ async def search_saavn(query):
                 print("API err:", e, flush=True)
     return None, None
 
-async def stream_song(ws, query, state_dict):
-    state_dict["playing"] = True
+async def stream_song(ws, query, st):
+    st["playing"] = True
     proc = None
     try:
         title, audio_url = await search_saavn(query)
@@ -105,7 +105,7 @@ async def stream_song(ws, query, state_dict):
         await send_tts(ws, "अब बज रहा है " + title, keep_open=True)
         proc = await asyncio.create_subprocess_exec("ffmpeg", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1", "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         buf = bytearray()
-        while not ws.closed and state_dict["playing"]:
+        while not ws.closed and st["playing"]:
             chunk = await proc.stdout.read(4096)
             if not chunk: break
             buf.extend(chunk)
@@ -114,22 +114,21 @@ async def stream_song(ws, query, state_dict):
                 ready = bytes(buf[:last_ogg])
                 del buf[:last_ogg]
                 for pkt in extract_opus(ready):
-                    if ws.closed or not state_dict["playing"]: break
+                    if ws.closed or not st["playing"]: break
                     await ws.send_bytes(pkt)
                     await asyncio.sleep(0.056)
-        if buf and not ws.closed and state_dict["playing"]:
+        if buf and not ws.closed and st["playing"]:
             for pkt in extract_opus(bytes(buf)):
-                if ws.closed or not state_dict["playing"]: break
+                if ws.closed or not st["playing"]: break
                 await ws.send_bytes(pkt)
                 await asyncio.sleep(0.056)
         if not ws.closed: await ws.send_json({"type": "tts", "state": "stop"})
     finally:
-        state_dict["playing"] = False
+        st["playing"] = False
         if proc and proc.returncode is None: proc.terminate()
 
-async def process_voice(ws, frames, state_dict):
-    frames = frames[6:]
-    if len(frames) < 10: return
+async def process_voice(ws, frames, st):
+    if len(frames) < 8: return
     offset = 16 if (len(frames[0]) > 20 and frames[0][0] == 0 and frames[0][1] == 0) else (4 if len(frames[0]) > 64 else 0)
     proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     wav_data, _ = await proc.communicate(input=build_ogg(frames, offset))
@@ -141,19 +140,19 @@ async def process_voice(ws, frames, state_dict):
             tr = await client.audio.transcriptions.create(file=("audio.wav", f.read()), model="whisper-large-v3-turbo", language="hi")
         txt = tr.text.strip()
         print("User said:", txt, flush=True)
-        bad = ["कर दो", "प्र ", "प्रफ़", "झाल", "प्रणाब", "धन्यवाद", "सब्सक्राइब", "थैंक यू", "ओके", "हम्म"]
+        bad = ["कर दो", "प्र ", "प्रफ़", "झाल", "प्रणाब", "प्रवाइब", "धन्यवाद", "सब्सक्राइब", "थैंक यू", "ओके", "हम्म"]
         if not txt or len(txt) < 4 or any(b in txt.lower() for b in bad): return
         await ws.send_json({"type": "stt", "text": txt})
         if any(w in txt.lower() for w in ["आवाज़", "आवाज", "वॉल्यूम", "volume", "साउंड"]):
             nums = re.findall(r"\d+", txt)
-            if nums: state_dict["vol"] = int(nums[0])
-            elif any(w in txt.lower() for w in ["फुल", "तेज़", "तेज", "बढ़ा", "ज्यादा", "ज़्यादा", "high", "max"]): state_dict["vol"] = min(100, state_dict["vol"] + 25)
-            elif any(w in txt.lower() for w in ["कम", "धीमा", "धीरे", "लो", "low", "down"]): state_dict["vol"] = max(15, state_dict["vol"] - 25)
-            await set_esp_volume(ws, state_dict["vol"])
+            if nums: st["vol"] = int(nums[0])
+            elif any(w in txt.lower() for w in ["फुल", "तेज़", "तेज", "बढ़ा", "ज्यादा", "ज़्यादा", "high", "max"]): st["vol"] = min(100, st["vol"] + 25)
+            elif any(w in txt.lower() for w in ["कम", "धीमा", "धीरे", "लो", "low", "down"]): st["vol"] = max(15, st["vol"] - 25)
+            await set_esp_volume(ws, st["vol"])
             return
         if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग", "चालीसा"]):
             await send_tts(ws, "ठीक है, गाना ढूंढ रहा हूँ।", keep_open=True)
-            await stream_song(ws, txt, state_dict)
+            await stream_song(ws, txt, st)
     except Exception as e:
         print("Err:", e, flush=True)
     finally:
@@ -163,26 +162,29 @@ async def handle_ws(req):
     ws = web.WebSocketResponse()
     await ws.prepare(req)
     print("ESP32 Connected!", flush=True)
-    frames, listening, state_dict = [], False, {"playing": False, "vol": 60}
+    frames, st = [], {"listening": False, "speaking": False, "playing": False, "vol": 60}
     async def listen_window():
-        nonlocal listening
-        frames.clear(); listening = True
+        frames.clear(); st["listening"] = True
+        print("Listening 5s...", flush=True)
         await asyncio.sleep(5.0)
-        if listening:
-            listening = False; fc = list(frames); frames.clear()
-            await process_voice(ws, fc, state_dict)
+        if st["listening"]:
+            st["listening"] = False; fc = list(frames); frames.clear()
+            await process_voice(ws, fc, st)
     async for msg in ws:
         if msg.type == WSMsgType.TEXT:
             d = json.loads(msg.data)
             if d.get("type") == "hello":
                 await ws.send_json({"type": "hello", "version": 1, "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
-            elif d.get("type") == "abort":
-                state_dict["playing"] = False
-            elif d.get("type") == "listen" and d.get("state") == "start" and not listening and not state_dict["playing"]:
+                st["speaking"] = True
+                await send_tts(ws, "बोलिए अमन")
+                st["speaking"] = False
                 asyncio.create_task(listen_window())
-        elif msg.type == WSMsgType.BINARY:
-            if listening and not state_dict["playing"]:
-                frames.append(msg.data)
+            elif d.get("type") == "abort":
+                st["playing"] = False
+            elif d.get("type") == "listen" and d.get("state") == "start" and not st["listening"] and not st["speaking"] and not st["playing"]:
+                asyncio.create_task(listen_window())
+        elif msg.type == WSMsgType.BINARY and st["listening"] and not st["speaking"] and not st["playing"]:
+            frames.append(msg.data)
     return ws
 
 app = web.Application()
@@ -190,4 +192,3 @@ app.router.add_get("/", handle_ota); app.router.add_post("/", handle_ota)
 app.router.add_get("/ota/", handle_ota); app.router.add_post("/ota/", handle_ota)
 app.router.add_get("/ws", handle_ws)
 web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
-                                      
