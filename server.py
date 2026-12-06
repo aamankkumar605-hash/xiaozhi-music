@@ -20,17 +20,16 @@ def ogg_crc(data):
 def build_ogg(frames, offset=0):
     serial, granule, pages = 12345678, 0, bytearray()
     def page(htype, gpos, seq, segs):
-        st = bytes([len(s) for s in segs])
-        body = b"".join(segs)
+        st, body = bytes([len(s) for s in segs]), b"".join(segs)
         hdr = struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, 0, len(segs)) + st
         return struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, ogg_crc(hdr + body), len(segs)) + st + body
     pages.extend(page(2, 0, 0, [struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 312, 16000, 0, 0)]))
     pages.extend(page(0, 0, 1, [struct.pack("<8sI", b"OpusTags", 6) + b"Python" + struct.pack("<I", 0)]))
     for i, f in enumerate(frames):
-        payload = f[offset:] if len(f) > offset else b""
-        if 0 < len(payload) < 255:
+        p = f[offset:] if len(f) > offset else b""
+        if 0 < len(p) < 255:
             granule += 960
-            pages.extend(page(4 if i == len(frames) - 1 else 0, granule, i + 2, [payload]))
+            pages.extend(page(4 if i == len(frames) - 1 else 0, granule, i + 2, [p]))
     return bytes(pages)
 
 def extract_opus(ogg):
@@ -40,8 +39,7 @@ def extract_opus(ogg):
         if pos + 27 + nseg > len(ogg): break
         st, dpos, pkt = pos + 27 + nseg, pos + 27 + nseg, bytearray()
         for sl in st:
-            pkt.extend(ogg[dpos : dpos + sl])
-            dpos += sl
+            pkt.extend(ogg[dpos : dpos + sl]); dpos += sl
             if sl < 255:
                 if pnum >= 2 and pkt: pkts.append(bytes(pkt))
                 pkt.clear()
@@ -60,48 +58,33 @@ async def send_tts(ws, text, keep_open=False):
     ogg, _ = await proc.communicate(input=mp3)
     for pkt in extract_opus(ogg):
         if ws.closed: break
-        await ws.send_bytes(pkt)
-        await asyncio.sleep(0.055)
-    if not keep_open and not ws.closed:
-        await ws.send_json({"type": "tts", "state": "stop"})
-
-async def set_esp_volume(ws, vol):
-    vol = max(10, min(100, int(vol)))
-    print("Volume:", vol, flush=True)
-    await ws.send_json({"type": "mcp", "payload": {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "self.audio_speaker.set_volume", "arguments": {"volume": vol}}}})
-    await ws.send_json({"type": "iot", "commands": [{"name": "Speaker", "method": "SetVolume", "parameters": {"volume": vol}}]})
-    await asyncio.sleep(0.2)
-    await send_tts(ws, f"वॉल्यूम {vol} कर दिया है।")
-
-async def search_saavn(query):
-    for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ", "लगाओ", "कर दो", "सॉन्ग"]:
-        query = query.replace(w, " ")
-    clean_q = " ".join(query.split())
-    if not clean_q: return None, None
-    q = urllib.parse.quote(clean_q)
-    u1 = "https://saavn.sumit" + ".co/api/search/songs?query=" + q
-    u2 = "https://jiosaavn-api-privatecvc2" + ".vercel.app/search/songs?query=" + q
-    async with ClientSession() as s:
-        for api in (u1, u2):
-            try:
-                async with s.get(api, timeout=8) as r:
-                    if r.status == 200:
-                        res = (await r.json()).get("data", {}).get("results", [])
-                        if res and res[0].get("downloadUrl"):
-                            dl = res[0]["downloadUrl"]
-                            return res[0].get("name", clean_q), (dl[1]["url"] if len(dl) > 1 else dl[0]["url"])
-            except Exception as e:
-                print("API err:", e, flush=True)
-    return None, None
+        await ws.send_bytes(pkt); await asyncio.sleep(0.055)
+    if not keep_open and not ws.closed: await ws.send_json({"type": "tts", "state": "stop"})
 
 async def stream_song(ws, query, st):
-    st["playing"] = True
-    proc = None
+    st["playing"] = True; proc = None
     try:
-        title, audio_url = await search_saavn(query)
+        for w in ["गाना", "चलाओ", "सुनाओ", "song", "play", "music", "का", "की", "के", "कोई", "बजाओ", "लगाओ", "कर दो", "सॉन्ग"]:
+            query = query.replace(w, " ")
+        clean_q = " ".join(query.split())
+        if not clean_q: return
+        q = urllib.parse.quote(clean_q)
+        u1 = "https://saavn.sumit" + ".co/api/search/songs?query=" + q
+        u2 = "https://jiosaavn-api-privatecvc2" + ".vercel.app/search/songs?query=" + q
+        title, audio_url = None, None
+        async with ClientSession() as s:
+            for api in (u1, u2):
+                try:
+                    async with s.get(api, timeout=8) as r:
+                        if r.status == 200:
+                            res = (await r.json()).get("data", {}).get("results", [])
+                            if res and res[0].get("downloadUrl"):
+                                dl = res[0]["downloadUrl"]
+                                title, audio_url = res[0].get("name", clean_q), (dl[1]["url"] if len(dl) > 1 else dl[0]["url"])
+                                break
+                except Exception: pass
         if not audio_url:
-            await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।")
-            return
+            await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।"); return
         await send_tts(ws, "अब बज रहा है " + title, keep_open=True)
         proc = await asyncio.create_subprocess_exec("ffmpeg", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1", "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         buf = bytearray()
@@ -111,17 +94,10 @@ async def stream_song(ws, query, st):
             buf.extend(chunk)
             last_ogg = buf.rfind(b"OggS")
             if last_ogg > 1024:
-                ready = bytes(buf[:last_ogg])
-                del buf[:last_ogg]
+                ready = bytes(buf[:last_ogg]); del buf[:last_ogg]
                 for pkt in extract_opus(ready):
                     if ws.closed or not st["playing"]: break
-                    await ws.send_bytes(pkt)
-                    await asyncio.sleep(0.056)
-        if buf and not ws.closed and st["playing"]:
-            for pkt in extract_opus(bytes(buf)):
-                if ws.closed or not st["playing"]: break
-                await ws.send_bytes(pkt)
-                await asyncio.sleep(0.056)
+                    await ws.send_bytes(pkt); await asyncio.sleep(0.056)
         if not ws.closed: await ws.send_json({"type": "tts", "state": "stop"})
     finally:
         st["playing"] = False
@@ -142,19 +118,15 @@ async def process_voice(ws, frames, st):
         print("User said:", txt, flush=True)
         bad = ["कर दो", "प्र ", "प्रफ़", "झाल", "प्रणाब", "प्रवाइब", "धन्यवाद", "सब्सक्राइब", "थैंक यू", "ओके", "हम्म"]
         if not txt or len(txt) < 4 or any(b in txt.lower() for b in bad): return
-        await ws.send_json({"type": "stt", "text": txt})
         if any(w in txt.lower() for w in ["आवाज़", "आवाज", "वॉल्यूम", "volume", "साउंड"]):
             nums = re.findall(r"\d+", txt)
-            if nums: st["vol"] = int(nums[0])
-            elif any(w in txt.lower() for w in ["फुल", "तेज़", "तेज", "बढ़ा", "ज्यादा", "ज़्यादा", "high", "max"]): st["vol"] = min(100, st["vol"] + 25)
-            elif any(w in txt.lower() for w in ["कम", "धीमा", "धीरे", "लो", "low", "down"]): st["vol"] = max(15, st["vol"] - 25)
-            await set_esp_volume(ws, st["vol"])
-            return
-        if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग", "चालीसा"]):
+            st["vol"] = int(nums[0]) if nums else (min(100, st["vol"] + 25) if any(w in txt.lower() for w in ["फुल", "तेज़", "तेज", "बढ़ा", "ज्यादा"]) else max(15, st["vol"] - 25))
+            await ws.send_json({"type": "mcp", "payload": {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "self.audio_speaker.set_volume", "arguments": {"volume": st["vol"]}}}})
+            await ws.send_json({"type": "iot", "commands": [{"name": "Speaker", "method": "SetVolume", "parameters": {"volume": st["vol"]}}]})
+            await send_tts(ws, f"वॉल्यूम {st['vol']} कर दिया है।")
+        elif any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग", "चालीसा"]):
             await send_tts(ws, "ठीक है, गाना ढूंढ रहा हूँ।", keep_open=True)
             await stream_song(ws, txt, st)
-    except Exception as e:
-        print("Err:", e, flush=True)
     finally:
         if os.path.exists(tpath): os.remove(tpath)
 
@@ -165,7 +137,6 @@ async def handle_ws(req):
     frames, st = [], {"listening": False, "speaking": False, "playing": False, "vol": 60}
     async def listen_window():
         frames.clear(); st["listening"] = True
-        print("Listening 5s...", flush=True)
         await asyncio.sleep(5.0)
         if st["listening"]:
             st["listening"] = False; fc = list(frames); frames.clear()
@@ -175,12 +146,9 @@ async def handle_ws(req):
             d = json.loads(msg.data)
             if d.get("type") == "hello":
                 await ws.send_json({"type": "hello", "version": 1, "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
-                st["speaking"] = True
-                await send_tts(ws, "बोलिए अमन")
-                st["speaking"] = False
+                st["speaking"] = True; await send_tts(ws, "बोलिए अमन"); st["speaking"] = False
                 asyncio.create_task(listen_window())
-            elif d.get("type") == "abort":
-                st["playing"] = False
+            elif d.get("type") == "abort": st["playing"] = False
             elif d.get("type") == "listen" and d.get("state") == "start" and not st["listening"] and not st["speaking"] and not st["playing"]:
                 asyncio.create_task(listen_window())
         elif msg.type == WSMsgType.BINARY and st["listening"] and not st["speaking"] and not st["playing"]:
