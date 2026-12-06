@@ -17,7 +17,7 @@ def ogg_crc(data):
             crc &= 0xFFFFFFFF
     return crc
 
-def build_ogg(frames):
+def build_ogg(frames, offset=0):
     serial, granule, pages = 12345678, 0, bytearray()
     def page(htype, gpos, seq, segs):
         st = bytes([len(s) for s in segs])
@@ -29,9 +29,10 @@ def build_ogg(frames):
     pages.extend(page(0, 0, 1, [struct.pack("<8sI", b"OpusTags", 6) + b"Python" + struct.pack("<I", 0)]))
     seq = 2
     for i, f in enumerate(frames):
-        if 0 < len(f) < 255:
+        payload = f[offset:] if len(f) > offset else b""
+        if 0 < len(payload) < 255:
             granule += 960
-            pages.extend(page(4 if i == len(frames) - 1 else 0, granule, seq, [f]))
+            pages.extend(page(4 if i == len(frames) - 1 else 0, granule, seq, [payload]))
             seq += 1
     return bytes(pages)
 
@@ -73,7 +74,7 @@ async def search_saavn(query):
         query = query.replace(w, " ")
     q = urllib.parse.quote(" ".join(query.split()) or "hanuman chalisa")
     print("Saavn Searching:", q, flush=True)
-    u1 = "https://saavn" + ".dev/api/search/songs?query=" + q
+    u1 = "https://saavn.sumit" + ".co/api/search/songs?query=" + q
     u2 = "https://jiosaavn-api-privatecvc2" + ".vercel.app/search/songs?query=" + q
     async with ClientSession() as s:
         for api in (u1, u2):
@@ -110,9 +111,11 @@ async def stream_song(ws, query):
 
 async def process_voice(ws, frames):
     if len(frames) < 5: return
-    ogg_data = build_ogg(frames)
-    # माइक की आवाज़ को 4 गुना तेज़ (volume=4.0) और साफ़ करें
-    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-af", "volume=4.0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    # पहला बाइट 0x00 होने का मतलब है कि इसमें Binary Protocol Header लगा है (4 या 16 बाइट्स)
+    offset = 16 if (len(frames[0]) > 20 and frames[0][0] == 0 and frames[0][1] == 0) else (4 if len(frames[0]) > 64 else 0)
+    print("Frame0 len:", len(frames[0]), "Hex:", frames[0][:16].hex(), "Using offset:", offset, flush=True)
+    ogg_data = build_ogg(frames, offset)
+    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     wav_data, _ = await proc.communicate(input=ogg_data)
     if len(wav_data) < 1000: return
 
@@ -126,6 +129,7 @@ async def process_voice(ws, frames):
         print("User said:", txt, flush=True)
         if not txt: return
         await ws.send_json({"type": "stt", "text": txt})
+        await send_tts(ws, "ठीक है, " + txt + " चला रहा हूँ।", keep_open=True)
         await stream_song(ws, txt)
     except Exception as e:
         print("Err:", e, flush=True)
@@ -153,7 +157,9 @@ async def handle_ws(req):
         if msg.type == WSMsgType.TEXT:
             d = json.loads(msg.data)
             if d.get("type") == "hello":
-                await ws.send_json({"type": "hello", "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
+                print("ESP32 Hello:", d, flush=True)
+                # version: 1 भेजने से ESP32 बिना एक्स्ट्रा बाइनरी हेडर के शुद्ध Opus फ्रेम्स भेजेगा!
+                await ws.send_json({"type": "hello", "version": 1, "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
             elif d.get("type") == "listen" and d.get("state") == "start" and not listening:
                 asyncio.create_task(listen_window())
         elif msg.type == WSMsgType.BINARY and listening:
