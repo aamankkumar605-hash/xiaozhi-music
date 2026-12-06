@@ -2,7 +2,7 @@ import asyncio, json, os, urllib.parse
 from aiohttp import web, ClientSession
 
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
-HEADERS = {"User-Agent": UA, "Accept": "application/json"}
+HEADERS = {"User-Agent": UA, "Accept": "*/*", "Referer": "https://jiosaavn.com"}
 
 async def handle_health(req):
     return web.Response(text="XiaoZhi Official Saavn Player Running!")
@@ -39,31 +39,48 @@ async def find_audio(query):
                         sdata = d2.get(song_id, {})
                         media_url = sdata.get("media_preview_url", "")
                         if media_url:
-                            # प्रिव्यू URL (जो 100% बिना किसी रोक के चलता है) या फुल ऑडियो लिंक
-                            return title, media_url
+                            full_url = media_url.replace("https://saavncdn.com", "https://saavncdn.com").replace("_96_p.mp4", "_96.mp4")
+                            return title, full_url
         except Exception as e:
             print("Official API err:", e, flush=True)
     return None, None
 
-async def stream_ffmpeg(req, audio_url):
+async def stream_via_aiohttp(req, audio_url):
     resp = web.StreamResponse(status=200, headers={"Content-Type": "audio/ogg"})
     await resp.prepare(req)
     proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-user_agent", UA,
-        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-        "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1",
+        "ffmpeg", "-i", "pipe:0", "-acodec", "libopus", "-ar", "16000", "-ac", "1",
         "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1",
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
     )
+
+    async def feed_input():
+        try:
+            async with ClientSession(headers=HEADERS) as s:
+                async with s.get(audio_url, timeout=30) as r:
+                    print("Audio HTTP status:", r.status, flush=True)
+                    async for chunk in r.content.iter_chunked(8192):
+                        if proc.stdin.is_closing():
+                            break
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+        except Exception as e:
+            print("Feed err:", e, flush=True)
+        finally:
+            if not proc.stdin.is_closing():
+                proc.stdin.close()
+
+    feeder = asyncio.create_task(feed_input())
     try:
         while True:
-            chunk = await proc.stdout.read(4096)
-            if not chunk:
+            out = await proc.stdout.read(4096)
+            if not out:
                 break
-            await resp.write(chunk)
+            await resp.write(out)
     except Exception:
         pass
     finally:
+        feeder.cancel()
         if proc.returncode is None:
             proc.terminate()
     return resp
@@ -75,7 +92,7 @@ async def handle_play(req):
     if not mp3_url:
         return web.Response(status=404, text="Song not found")
     print("Streaming:", title, mp3_url, flush=True)
-    return await stream_ffmpeg(req, mp3_url)
+    return await stream_via_aiohttp(req, mp3_url)
 
 app = web.Application()
 app.router.add_get("/", handle_health)
