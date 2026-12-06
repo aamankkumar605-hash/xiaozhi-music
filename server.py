@@ -55,7 +55,6 @@ def extract_opus(ogg):
 async def set_esp_volume(ws, vol):
     vol = max(10, min(100, int(vol)))
     print("Setting volume:", vol, flush=True)
-    # XiaoZhi Device MCP वॉल्यूम कमांड
     await ws.send_json({
         "type": "mcp",
         "payload": {
@@ -120,7 +119,6 @@ async def stream_song(ws, query, state_dict):
             await send_tts(ws, "माफ़ कीजिये, यह गाना नहीं मिला।")
             return
         await send_tts(ws, "अब बज रहा है " + title, keep_open=True)
-        # लाइव स्ट्रीमिंग (RAM बचाते हुए पूरा गाना बजाएं)
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
             "-i", audio_url, "-acodec", "libopus", "-ar", "16000", "-ac", "1",
@@ -135,7 +133,6 @@ async def stream_song(ws, query, state_dict):
             if not chunk:
                 break
             buf.extend(chunk)
-            # जब भी पर्याप्त Ogg पेज जमा हों, तुरंत डिकोड करके भेजें
             last_ogg = buf.rfind(b"OggS")
             if last_ogg > 1024:
                 ready_part = bytes(buf[:last_ogg])
@@ -174,7 +171,6 @@ async def process_voice(ws, frames, state_dict):
         txt = tr.text.strip()
         print("User said:", txt, flush=True)
 
-        # Whisper की खाली शोर वाली झूठी आवाज़ों (Hallucinations) को रोकें
         bad_phrases = ["कर दो", "प्र ", "प्रफ़", "झाल", "प्रणाब", "धन्यवाद", "सब्सक्राइब", "थैंक यू", "ओके", "हम्म"]
         if not txt or len(txt) < 4 or any(b in txt.lower() for b in bad_phrases):
             print("Ignored noise/hallucination.", flush=True)
@@ -182,7 +178,6 @@ async def process_voice(ws, frames, state_dict):
 
         await ws.send_json({"type": "stt", "text": txt})
 
-        # 1. आवाज़ (Volume) कंट्रोल चेक करें
         if any(w in txt.lower() for w in ["आवाज़", "आवाज", "वॉल्यूम", "volume", "साउंड"]):
             nums = re.findall(r"\d+", txt)
             if nums:
@@ -194,7 +189,6 @@ async def process_voice(ws, frames, state_dict):
             await set_esp_volume(ws, state_dict["vol"])
             return
 
-        # 2. गाना चलाने के स्पष्ट शब्द होने पर ही गाना चलाएं
         if any(w in txt.lower() for w in ["गाना", "चलाओ", "सुनाओ", "बजाओ", "लगाओ", "song", "play", "भजन", "music", "सॉन्ग", "चालीसा"]):
             await send_tts(ws, "ठीक है, गाना ढूंढ रहा हूँ।", keep_open=True)
             await stream_song(ws, txt, state_dict)
@@ -223,11 +217,11 @@ async def handle_ws(req):
 
     async for msg in ws:
         if msg.type == WSMsgType.TEXT:
-    d = json.loads(msg.data)
-msg_type = d.get("type")
-if msg_type == "hello":
-await ws.send_json({"type": "hello", "version": 1, "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
-elif msg_type == "abort":
+            d = json.loads(msg.data)
+            msg_type = d.get("type")
+            if msg_type == "hello":
+                await ws.send_json({"type": "hello", "version": 1, "transport": "websocket", "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}})
+            elif msg_type == "abort":
 state_dict["playing"] = False
 elif msg_type == "listen" and d.get("state") == "start":
 if not listening and not state_dict["playing"]:
@@ -236,7 +230,9 @@ elif msg.type == WSMsgType.BINARY and listening and not state_dict["playing"]:
 frames.append(msg.data)
 return ws
 app = web.Application()
-app.router.add_get("/", handle_ota); app.router.add_post("/", handle_ota)
-app.router.add_get("/ota/", handle_ota); app.router.add_post("/ota/", handle_ota)
+app.router.add_get("/", handle_ota)
+app.router.add_post("/", handle_ota)
+app.router.add_get("/ota/", handle_ota)
+app.router.add_post("/ota/", handle_ota)
 app.router.add_get("/ws", handle_ws)
 web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
