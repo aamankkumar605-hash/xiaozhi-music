@@ -20,9 +20,9 @@ def ogg_crc(data):
 def build_ogg(frames, offset=0):
     serial, granule, pages = 12345678, 0, bytearray()
     def page(htype, gpos, seq, segs):
-        st, body = bytes([len(s) for s in segs]), b"".join(segs)
-        hdr = struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, 0, len(segs)) + st
-        return struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, ogg_crc(hdr + body), len(segs)) + st + body
+        seg_t, body = bytes([len(s) for s in segs]), b"".join(segs)
+        hdr = struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, 0, len(segs)) + seg_t
+        return struct.pack("<4sBBqIIIB", b"OggS", 0, htype, gpos, serial, seq, ogg_crc(hdr + body), len(segs)) + seg_t + body
     pages.extend(page(2, 0, 0, [struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 312, 16000, 0, 0)]))
     pages.extend(page(0, 0, 1, [struct.pack("<8sI", b"OpusTags", 6) + b"Python" + struct.pack("<I", 0)]))
     for i, f in enumerate(frames):
@@ -37,8 +37,9 @@ def extract_opus(ogg):
     while pos + 27 <= len(ogg) and ogg[pos:pos+4] == b'OggS':
         nseg = ogg[pos + 26]
         if pos + 27 + nseg > len(ogg): break
-        st, dpos, pkt = pos + 27 + nseg, pos + 27 + nseg, bytearray()
-        for sl in st:
+        seg_table = ogg[pos + 27 : pos + 27 + nseg]
+        dpos, pkt = pos + 27 + nseg, bytearray()
+        for sl in seg_table:
             pkt.extend(ogg[dpos : dpos + sl]); dpos += sl
             if sl < 255:
                 if pnum >= 2 and pkt: pkts.append(bytes(pkt))
@@ -103,21 +104,26 @@ async def process_voice(ws, frames, st):
     frames = frames[6:]
     if len(frames) < 10: return
     offset = 16 if (len(frames[0]) > 20 and frames[0][0] == 0 and frames[0][1] == 0) else (4 if len(frames[0]) > 64 else 0)
-    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-af", "highpass=f=200,lowpass=f=3200,afftdn", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    proc = await asyncio.create_subprocess_exec("ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     wav_data, _ = await proc.communicate(input=build_ogg(frames, offset))
     if len(wav_data) < 1000: return
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(wav_data); tpath = tmp.name
     try:
         with open(tpath, "rb") as f:
-            tr = await client.audio.transcriptions.create(file=("audio.wav", f.read()), model="whisper-large-v3-turbo", language="hi")
+            tr = await client.audio.transcriptions.create(
+                file=("audio.wav", f.read()),
+                model="whisper-large-v3-turbo",
+                language="hi",
+                prompt="यह हिंदी भाषा है। आवाज 100 पर सेट करो, वॉल्यूम कम करो, हनुमान चालीसा चलाओ, केसरिया गाना सुनाओ।"
+            )
         txt = tr.text.strip()
         print("User said:", txt, flush=True)
-        bad = ["कर दो", "प्र ", "प्रफ़", "झाल", "प्रणाब", "प्रवाइब", "धन्यवाद", "सब्सक्राइब", "थैंक यू", "ओके", "हम्म", "दो दो"]
+        bad = ["कर दो", "प्र ", "प्रफ़", "झाल", "प्रणाब", "प्रवाइब", "धन्यवाद", "सब्सक्राइब", "थैंक यू", "ओके", "हम्म", "दो दो", "यह हिंदी भाषा"]
         if not txt or len(txt) < 4 or any(b in txt.lower() for b in bad): return
-        if any(w in txt.lower() for w in ["आवाज़", "आवाज", "वॉल्यूम", "volume", "साउंड"]):
+        if any(w in txt.lower() for w in ["आवाज़", "आवाज", "वॉल्यूम", "volume", "साउंड", "100", "फुल"]):
             nums = re.findall(r"\d+", txt)
-            st["vol"] = int(nums[0]) if nums else (min(100, st["vol"] + 25) if any(w in txt.lower() for w in ["फुल", "तेज़", "तेज", "बढ़ा", "ज्यादा"]) else max(15, st["vol"] - 25))
+            st["vol"] = int(nums[0]) if nums else (min(100, st["vol"] + 25) if any(w in txt.lower() for w in ["फुल", "तेज़", "तेज", "बढ़ा", "ज्यादा", "100"]) else max(15, st["vol"] - 25))
             await ws.send_json({"type": "mcp", "payload": {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "self.audio_speaker.set_volume", "arguments": {"volume": st["vol"]}}}})
             await ws.send_json({"type": "iot", "commands": [{"name": "Speaker", "method": "SetVolume", "parameters": {"volume": st["vol"]}}]})
             await send_tts(ws, f"वॉल्यूम {st['vol']} कर दिया है।")
