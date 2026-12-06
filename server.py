@@ -1,4 +1,4 @@
-import asyncio, json, os, urllib.parse
+import asyncio, json, os, tempfile, urllib.parse
 from aiohttp import web, ClientSession
 
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -39,60 +39,54 @@ async def find_audio(query):
                         sdata = d2.get(song_id, {})
                         media_url = sdata.get("media_preview_url", "")
                         if media_url:
+                            # दोनों लिंक तैयार रखें: फुल ऑडियो और प्रिव्यू
                             full_url = media_url.replace("preview.", "aac.").replace("_96_p.mp4", "_96.mp4")
-                            return title, full_url
+                            return title, [full_url, media_url]
         except Exception as e:
             print("Official API err:", e, flush=True)
     return None, None
 
-async def stream_via_aiohttp(req, audio_url):
-    resp = web.StreamResponse(status=200, headers={"Content-Type": "audio/ogg"})
-    await resp.prepare(req)
-    proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-i", "pipe:0", "-acodec", "libopus", "-ar", "16000", "-ac", "1",
-        "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1",
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-    )
-
-    async def feed_input():
-        try:
-            async with ClientSession(headers=HEADERS) as s:
-                async with s.get(audio_url, timeout=30) as r:
-                    print("Audio HTTP status:", r.status, flush=True)
-                    async for chunk in r.content.iter_chunked(8192):
-                        if proc.stdin.is_closing():
-                            break
-                        proc.stdin.write(chunk)
-                        await proc.stdin.drain()
-        except Exception as e:
-            print("Feed err:", e, flush=True)
-        finally:
-            if not proc.stdin.is_closing():
-                proc.stdin.close()
-
-    feeder = asyncio.create_task(feed_input())
-    try:
-        while True:
-            out = await proc.stdout.read(4096)
-            if not out:
-                break
-            await resp.write(out)
-    except Exception:
-        pass
-    finally:
-        feeder.cancel()
-        if proc.returncode is None:
-            proc.terminate()
-    return resp
-
 async def handle_play(req):
     q = req.query.get("q", "hanuman chalisa")
     print("Playing query:", q, flush=True)
-    title, mp3_url = await find_audio(q)
-    if not mp3_url:
+    title, urls = await find_audio(q)
+    if not urls:
         return web.Response(status=404, text="Song not found")
-    print("Streaming:", title, mp3_url, flush=True)
-    return await stream_via_aiohttp(req, mp3_url)
+    if isinstance(urls, str):
+        urls = [urls]
+
+    raw_bytes = b""
+    async with ClientSession(headers=HEADERS) as s:
+        for u in urls:
+            try:
+                async with s.get(u, timeout=15) as r:
+                    print("Audio HTTP status:", r.status, u[:45], flush=True)
+                    if r.status == 200:
+                        raw_bytes = await r.read()
+                        if len(raw_bytes) > 5000:
+                            break
+            except Exception as e:
+                print("Download err:", e, flush=True)
+
+    if len(raw_bytes) < 5000:
+        return web.Response(status=502, text="Audio download blocked")
+
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+        tmp.write(raw_bytes)
+        in_path = tmp.name
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-i", in_path, "-acodec", "libopus", "-ar", "16000", "-ac", "1",
+            "-frame_duration", "60", "-b:a", "24k", "-f", "ogg", "pipe:1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        ogg_data, _ = await proc.communicate()
+        print("Encoded OGG bytes:", len(ogg_data), flush=True)
+        return web.Response(body=ogg_data, content_type="audio/ogg")
+    finally:
+        if os.path.exists(in_path):
+            os.remove(in_path)
 
 app = web.Application()
 app.router.add_get("/", handle_health)
