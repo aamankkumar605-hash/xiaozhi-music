@@ -1,27 +1,36 @@
-import asyncio, json, os, urllib.parse
+import asyncio, os, urllib.parse
 from aiohttp import web, ClientSession
-import websockets
-
-MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "")
 
 async def handle_health(req):
     return web.Response(text="XiaoZhi Direct Music Player Running!")
 
-async def search_saavn(query):
+async def find_audio(query):
     q = urllib.parse.quote(query)
-    u1 = "https://saavn.sumit" + ".co/api/search/songs?query=" + q
-    u2 = "https://jiosaavn-api-privatecvc2" + ".vercel.app/search/songs?query=" + q
+    apis = [
+        ("saavn", "https://saavn.sumit" + ".co/api/search/songs?query=" + q),
+        ("saavn", "https://jiosaavn-api-privatecvc2" + ".vercel.app/search/songs?query=" + q),
+        ("saavn", "https://saavn-api-two" + ".vercel.app/api/search/songs?query=" + q),
+        ("itunes", f"https://apple.com{q}&country=IN&media=music&limit=1")
+    ]
     async with ClientSession() as s:
-        for api in (u1, u2):
+        for kind, url in apis:
             try:
-                async with s.get(api, timeout=8) as r:
-                    if r.status == 200:
-                        res = (await r.json()).get("data", {}).get("results", [])
+                async with s.get(url, timeout=8) as r:
+                    print("Trying:", kind, r.status, flush=True)
+                    if r.status != 200:
+                        continue
+                    data = await r.json(content_type=None)
+                    if kind == "saavn":
+                        res = data.get("data", {}).get("results", [])
                         if res and res[0].get("downloadUrl"):
                             dl = res[0]["downloadUrl"]
                             return res[0].get("name", query), (dl[1]["url"] if len(dl) > 1 else dl[0]["url"])
+                    elif kind == "itunes":
+                        res = data.get("results", [])
+                        if res and res[0].get("previewUrl"):
+                            return res[0].get("trackName", query), res[0]["previewUrl"]
             except Exception as e:
-                print("Saavn err:", e, flush=True)
+                print("API err:", kind, e, flush=True)
     return None, None
 
 async def stream_ffmpeg(req, audio_url):
@@ -49,20 +58,14 @@ async def stream_ffmpeg(req, audio_url):
 async def handle_play(req):
     q = req.query.get("q", "hanuman chalisa")
     print("Playing query:", q, flush=True)
-    title, mp3_url = await search_saavn(q)
+    title, mp3_url = await find_audio(q)
     if not mp3_url:
+        print("No audio found for:", q, flush=True)
         return web.Response(status=404, text="Song not found")
     print("Streaming:", title, flush=True)
     return await stream_ffmpeg(req, mp3_url)
 
-async def handle_stream(req):
-    audio_url = req.query.get("url", "")
-    if not audio_url:
-        return web.Response(status=400, text="Missing url")
-    return await stream_ffmpeg(req, audio_url)
-
 app = web.Application()
 app.router.add_get("/", handle_health)
 app.router.add_get("/play", handle_play)
-app.router.add_get("/stream", handle_stream)
 web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
