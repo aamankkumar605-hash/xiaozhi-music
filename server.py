@@ -39,7 +39,7 @@ async def find_audio(query):
                         sdata = d2.get(song_id, {})
                         media_url = sdata.get("media_preview_url", "")
                         if media_url:
-                            full_url = media_url.replace("https://saavncdn.com", "https://saavncdn.com").replace("_96_p.mp4", "_96.mp4")
+                            full_url = media_url.replace("preview.", "aac.").replace("_96_p.mp4", "_96.mp4")
                             return title, full_url
         except Exception as e:
             print("Official API err:", e, flush=True)
